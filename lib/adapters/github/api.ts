@@ -213,3 +213,85 @@ export async function listRecentCommitsOnBranch(
     return { commits: [], ok: false };
   }
 }
+
+type WorkflowRunListItem = {
+  id: number;
+  name?: string;
+  head_sha?: string;
+  conclusion?: string | null;
+};
+
+/**
+ * Finds the `head_sha` of the newest previous successful run of the same workflow on `branch`,
+ * excluding `excludeRunId` and runs pointing at `headSha` itself.
+ */
+export async function findPreviousSuccessfulRunSha(
+  auth: GitHubAuth,
+  params: {
+    workflowId?: number;
+    workflowName: string;
+    branch: string;
+    excludeRunId: number;
+    headSha: string;
+  }
+): Promise<string | null> {
+  const [owner, repo] = auth.repository.split('/');
+  if (!owner || !repo || !params.branch) return null;
+
+  const branchQuery = encodeURIComponent(params.branch);
+  const path =
+    params.workflowId !== undefined
+      ? `/repos/${owner}/${repo}/actions/workflows/${params.workflowId}/runs?branch=${branchQuery}&status=success&per_page=20`
+      : `/repos/${owner}/${repo}/actions/runs?branch=${branchQuery}&status=success&per_page=30`;
+
+  try {
+    type RunsResponse = { workflow_runs?: WorkflowRunListItem[] };
+    const data = await githubApiGet<RunsResponse>(auth, path);
+    for (const run of data.workflow_runs ?? []) {
+      if (run.id === params.excludeRunId) continue;
+      if (params.workflowId === undefined && run.name !== params.workflowName) continue;
+      if (run.conclusion && run.conclusion !== 'success') continue;
+      if (run.head_sha && run.head_sha !== params.headSha) return run.head_sha;
+    }
+    return null;
+  } catch (err) {
+    log.info(`Could not list previous successful runs for ${params.workflowName} on ${params.branch}`, err);
+    return null;
+  }
+}
+
+/**
+ * Commits in `baseSha...headSha`, newest first, capped at `limit`.
+ * Returns `ok: false` when the comparison fails or branches diverged/behind.
+ */
+export async function compareCommitsRange(
+  auth: GitHubAuth,
+  baseSha: string,
+  headSha: string,
+  options: { limit: number }
+): Promise<RecentCommitsList> {
+  const [owner, repo] = auth.repository.split('/');
+  if (!owner || !repo || options.limit <= 0) return { commits: [], ok: true };
+
+  try {
+    type CompareResponse = { status?: string; commits?: CommitListItem[] };
+    const data = await githubApiGet<CompareResponse>(
+      auth,
+      `/repos/${owner}/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
+    );
+    if (data.status && data.status !== 'ahead' && data.status !== 'identical') {
+      log.info(
+        `Compare ${baseSha.slice(0, 7)}...${headSha.slice(0, 7)} status is "${data.status}"; falling back`
+      );
+      return { commits: [], ok: false };
+    }
+    const items = (data.commits ?? []).slice(-options.limit).reverse();
+    return {
+      commits: items.map((item) => ({ sha: item.sha, message: item.commit?.message ?? '' })),
+      ok: true,
+    };
+  } catch (err) {
+    log.info(`Could not compare ${baseSha.slice(0, 7)}...${headSha.slice(0, 7)}`, err);
+    return { commits: [], ok: false };
+  }
+}

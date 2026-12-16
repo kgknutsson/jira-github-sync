@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   resolveIssueKeysForPush,
   resolveIssueKeysForWorkflowRun,
+  resolveIssueKeysSinceLastSuccess,
 } from '../lib/actions/issueKeyResolution';
 import { DEFAULT_SYNC_OPTIONS } from '../lib/config/syncOptions';
 
@@ -533,5 +534,112 @@ describe('resolveIssueKeysForWorkflowRun', () => {
     );
 
     expect(keys).toEqual([]);
+  });
+});
+
+describe('resolveIssueKeysSinceLastSuccess', () => {
+  beforeEach(() => {
+    vi.stubEnv('GITHUB_TOKEN', 'gh-token');
+    vi.stubEnv('GITHUB_REPOSITORY', 'org/repo');
+  });
+
+  it('collects only keys between the previous successful workflow run and headSha', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/actions/workflows/55/runs?branch=dev&status=success')) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              { id: 100, head_sha: 'head-sha', head_branch: 'dev', name: 'Deploy' },
+              { id: 90, head_sha: 'prev-sha', head_branch: 'dev', name: 'Deploy' },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/compare/prev-sha...head-sha')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ahead',
+            commits: [
+              { sha: 'c1', commit: { message: 'KCM-215 fix A' } },
+              { sha: 'c2', commit: { message: 'KCM-216 fix B [skip-jira]' } },
+              { sha: 'c3', commit: { message: 'KCM-217 fix C' } },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/pulls')) return new Response(JSON.stringify([]), { status: 200 });
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pattern = /KCM-\d+/gi;
+    const extractAll = (parts: { commitMessage?: string | null; title?: string | null }) =>
+      [...(parts.title ?? ''), ...(parts.commitMessage ?? '')]
+        .join('')
+        .match(pattern)
+        ?.map((k) => k.toUpperCase()) ?? [];
+
+    const keys = await resolveIssueKeysSinceLastSuccess(
+      'head-sha',
+      'dev',
+      'org/repo',
+      { workflowId: 55, workflowName: 'Deploy', runId: 100 },
+      extractAll,
+      {
+        resolveKeyFromCommitMessage: true,
+        resolveKeysFromRecentCommits: 10,
+        allowRecentCommitScan: true,
+        skipMarker: '[skip-jira]',
+      }
+    );
+
+    expect(keys).toEqual(['KCM-217', 'KCM-215']);
+  });
+
+  it('falls back to normal workflow_run resolution when no previous successful run exists', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/actions/workflows/55/runs?branch=dev&status=success')) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [{ id: 100, head_sha: 'head-sha', head_branch: 'dev', name: 'Deploy' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/commits/head-sha')) {
+        return new Response(JSON.stringify({ commit: { message: 'KCM-1 initial deploy' } }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith('/commits/head-sha/pulls')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pattern = /KCM-\d+/gi;
+    const extractAll = (parts: { commitMessage?: string | null }) =>
+      [...(parts.commitMessage ?? '').matchAll(pattern)].map((m) => m[0]!.toUpperCase());
+
+    const keys = await resolveIssueKeysSinceLastSuccess(
+      'head-sha',
+      'dev',
+      'org/repo',
+      { workflowId: 55, workflowName: 'Deploy', runId: 100 },
+      extractAll,
+      {
+        resolveKeyFromCommitMessage: true,
+        resolveKeysFromRecentCommits: 0,
+        allowRecentCommitScan: true,
+        skipMarker: null,
+      }
+    );
+
+    expect(keys).toEqual(['KCM-1']);
   });
 });

@@ -152,6 +152,101 @@ describe('rules file', () => {
     const { config } = parseConfigText(withRule('name: Done\nwhen: release\ntransitionTo: Done'));
     expect(config?.options.noTransitionMessageId).toBeNull();
   });
+
+  it('parses statusOrder, defaultDirection, rule direction, array jiraStatus filters, and issueKeys', () => {
+    const yaml = [
+      'projectKey: PROJ',
+      'statusOrder:',
+      '  - In Progress',
+      '  - In Review',
+      '  - Deployed (Dev)',
+      '  - Deployed (Test)',
+      '  - Done',
+      'options:',
+      '  defaultDirection: forward-only',
+      'deploy:',
+      '  branchToEnvironment: { dev: dev, test: test }',
+      '  environmentToJiraStatus: { dev: Deployed (Dev), test: Deployed (Test) }',
+      'rules:',
+      '  - name: Deploy diff',
+      '    when: workflow_run',
+      '    if: { workflow: Deploy, runEvent: push, conclusion: success }',
+      '    unlessJiraStatus: [Done, CANCELLED]',
+      '    issueKeys: since-last-success',
+      '    deployToJiraStatus: true',
+      '  - name: Rework',
+      '    when: pull_request_review',
+      '    if: { action: submitted, prState: open, reviewState: changes_requested }',
+      '    ifJiraStatus: [In Review, Deployed (Dev)]',
+      '    direction: any',
+      '    issueKeys: head-only',
+      '    transitionTo: In Progress',
+    ].join('\n');
+    const { config, issues } = parseConfigText(yaml);
+    expect(issues).toEqual([]);
+    expect(config?.statusOrder).toEqual(['In Progress', 'In Review', 'Deployed (Dev)', 'Deployed (Test)', 'Done']);
+    expect(config?.options.defaultDirection).toBe('forward-only');
+    expect(config?.rules[0]).toMatchObject({
+      issueKeys: 'since-last-success',
+      when: { jiraStatusIsNot: ['Done', 'CANCELLED'] },
+      then: { kind: 'deploy' },
+    });
+    expect(config?.rules[1]).toMatchObject({
+      issueKeys: 'head-only',
+      when: { jiraStatusIs: ['In Review', 'Deployed (Dev)'] },
+      then: { kind: 'transition', status: 'In Progress', direction: 'any' },
+    });
+  });
+
+  it('validates statusOrder, direction, and issueKeys constraints', () => {
+    expect(
+      errorsOf(
+        withRule(
+          'name: Forward\nwhen: release\ndirection: forward-only\ntransitionTo: Done'
+        )
+      )[0]?.message
+    ).toContain('require a top-level statusOrder list');
+
+    expect(
+      errorsOf(
+        withRule(
+          'name: CommentDir\nwhen: release\ndirection: forward-only\ncomment: note',
+          'statusOrder: [In Progress, Done]\n'
+        )
+      )[0]?.message
+    ).toContain('direction only applies with transitionTo or deployToJiraStatus');
+
+    expect(
+      errorsOf(
+        withRule(
+          'name: BadKeys\nwhen: pull_request\nissueKeys: since-last-success\ntransitionTo: Done'
+        )
+      )[0]?.message
+    ).toContain('issueKeys "since-last-success" only works on workflow_run rules');
+
+    expect(
+      errorsOf(
+        withRule(
+          'name: DupOrder\nwhen: release\ntransitionTo: Done',
+          'statusOrder: [In Progress, Done, In Progress]\n'
+        )
+      )[0]?.message
+    ).toContain('more than once');
+
+    const { config, issues } = parseConfigText(
+      withRule(
+        'name: UnknownTarget\nwhen: release\ndirection: forward-only\ntransitionTo: Shipped',
+        'statusOrder: [In Progress, Done]\n'
+      )
+    );
+    expect(config).not.toBeNull();
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        level: 'warning',
+        message: expect.stringContaining('is not in statusOrder'),
+      })
+    );
+  });
 });
 
 describe('JSON schema', () => {
@@ -160,6 +255,25 @@ describe('JSON schema', () => {
   it('accepts the sample config', () => {
     const valid = validate(parseYaml(SAMPLE));
     expect(valid, JSON.stringify(validate.errors, null, 2)).toBe(true);
+  });
+
+  it('accepts statusOrder, defaultDirection, direction, issueKeys, and array jiraStatus filters', () => {
+    const yaml = [
+      'projectKey: PROJ',
+      'statusOrder: [In Progress, In Review, Done]',
+      'options:',
+      '  defaultDirection: forward-only',
+      'rules:',
+      '  - name: PR merged',
+      '    when: pull_request',
+      '    if: { action: closed, merged: true }',
+      '    ifJiraStatus: [In Progress, In Review]',
+      '    unlessJiraStatus: [Done]',
+      '    direction: forward-only',
+      '    issueKeys: all-matching',
+      '    transitionTo: Done',
+    ].join('\n');
+    expect(validate(parseYaml(yaml)), JSON.stringify(validate.errors, null, 2)).toBe(true);
   });
 
   it('rejects configs the loader rejects', () => {

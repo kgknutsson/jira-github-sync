@@ -33,6 +33,7 @@ export function contextFromParsed(parsed: ParsedGitHubEvent, repository: string)
       return {
         event: 'workflow_run',
         workflowName: parsed.workflowName,
+        ...(parsed.workflowId !== undefined ? { workflowId: parsed.workflowId } : {}),
         runEvent: parsed.runEvent,
         conclusion: parsed.conclusion,
         headSha: parsed.headSha,

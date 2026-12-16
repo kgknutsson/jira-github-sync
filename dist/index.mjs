@@ -7672,11 +7672,17 @@ async function listProjectStatusNames(config, projectKey) {
 }
 
 // lib/adapters/jira/preflightConfig.ts
+function addStatuses(names, value) {
+  if (!value) return;
+  if (typeof value === "string") names.add(value);
+  else for (const item of value) names.add(item);
+}
 function jiraStatusNamesFromConfig(built) {
   const names = new Set(Object.values(built.deploy.environmentToJiraStatus));
+  for (const status of built.statusOrder ?? []) names.add(status);
   for (const rule of built.rules) {
-    if (rule.when.jiraStatusIs) names.add(rule.when.jiraStatusIs);
-    if (rule.when.jiraStatusIsNot) names.add(rule.when.jiraStatusIsNot);
+    addStatuses(names, rule.when.jiraStatusIs);
+    addStatuses(names, rule.when.jiraStatusIsNot);
     if (rule.then.kind === "transition") names.add(rule.then.status);
   }
   return [...names].sort();
@@ -7929,27 +7935,26 @@ function auditMultiIssueCommentFanOut(built) {
   const findings = [];
   const scanLimit = built.options.resolveKeysFromRecentCommits;
   const processAll = built.options.processAllMatchingIssueKeys;
-  if (scanLimit > 0) {
-    for (const rule of built.rules) {
-      if (!ruleOnPushWorkflowRun(rule)) continue;
+  for (const rule of built.rules) {
+    const scansMany = rule.issueKeys === "since-last-success" || rule.issueKeys !== "head-only" && scanLimit > 0 && ruleOnPushWorkflowRun(rule);
+    if (scansMany) {
       const step = rule.then;
-      if (step.kind === "comment") continue;
-      if (!transitionOrDeployStep(step)) continue;
-      if (ruleAllowsComments(step) && step.commentAfterSuccess) {
-        findings.push({
-          level: "warning",
-          message: `Rule "${rule.name}" may post commentAfterSuccess on each issue updated by recent-commit scanning (up to ${scanLimit} commits)`
-        });
+      if (step.kind !== "comment" && transitionOrDeployStep(step)) {
+        if (ruleAllowsComments(step) && step.commentAfterSuccess) {
+          const scope = rule.issueKeys === "since-last-success" ? "since-last-success scanning" : `recent-commit scanning (up to ${scanLimit} commits)`;
+          findings.push({
+            level: "warning",
+            message: `Rule "${rule.name}" may post commentAfterSuccess on each issue updated by ${scope}`
+          });
+        }
       }
     }
-  }
-  if (processAll) {
-    for (const rule of built.rules) {
-      if (rule.then.kind !== "comment") continue;
+    const fanOutAll = rule.issueKeys === "all-matching" || rule.issueKeys !== "head-only" && processAll;
+    if (fanOutAll && rule.then.kind === "comment") {
       if (rule.event === "pull_request" || rule.event === "pull_request_review" || rule.event === "issue_comment") {
         findings.push({
           level: "warning",
-          message: `Rule "${rule.name}" posts a comment for every issue key in the ${rule.event} text (processAllMatchingIssueKeys is enabled)`
+          message: `Rule "${rule.name}" posts a comment for every issue key in the ${rule.event} text`
         });
       }
     }
@@ -8102,10 +8107,10 @@ function auditWorkflow(built, workflowText, options = {}) {
       message: "Grant pull-requests: read so the action can find the PR (and issue key) for commits and comments"
     });
   }
-  if (built.rules.some((rule) => rule.then.kind === "deploy") && grants(permissions, "actions") === false) {
+  if ((built.rules.some((rule) => rule.then.kind === "deploy") || built.rules.some((rule) => rule.issueKeys === "since-last-success")) && grants(permissions, "actions") === false) {
     findings.push({
       level: "warning",
-      message: "Grant actions: read so deploy rules can read job names (otherwise only the branch map is used)"
+      message: "Grant actions: read so deploy and since-last-success rules can read workflow runs and job names"
     });
   }
   return findings;
@@ -8116,6 +8121,7 @@ var DEFAULT_SYNC_OPTIONS = {
   resolveKeyFromCommitMessage: true,
   processAllMatchingIssueKeys: false,
   resolveKeysFromRecentCommits: 100,
+  defaultDirection: "any",
   failOnJiraError: true,
   skipMarker: "[skip-jira]",
   noTransitionMessageId: "noTransition"
@@ -8141,6 +8147,29 @@ function validateBuiltSyncConfig(built) {
   if (built.rules.length === 0) {
     issues.push({ level: "error", message: "No rules defined", path: ["rules"] });
   }
+  const statusOrder = built.statusOrder ?? [];
+  const statusOrderSet = /* @__PURE__ */ new Set();
+  statusOrder.forEach((status, index) => {
+    if (statusOrderSet.has(status)) {
+      issues.push({
+        level: "error",
+        message: `statusOrder lists "${status}" more than once`,
+        path: ["statusOrder", index]
+      });
+    }
+    statusOrderSet.add(status);
+  });
+  const mergedOptions = { ...DEFAULT_SYNC_OPTIONS, ...built.options };
+  const usesForwardOnly = mergedOptions.defaultDirection === "forward-only" || built.rules.some(
+    (rule) => (rule.then.kind === "transition" || rule.then.kind === "deploy") && rule.then.direction === "forward-only"
+  );
+  if (usesForwardOnly && statusOrder.length === 0) {
+    issues.push({
+      level: "error",
+      message: "forward-only transitions require a top-level statusOrder list",
+      path: mergedOptions.defaultDirection === "forward-only" ? ["options", "defaultDirection"] : ["statusOrder"]
+    });
+  }
   const namesById = /* @__PURE__ */ new Map();
   built.rules.forEach((rule, index) => {
     const other = namesById.get(rule.id);
@@ -8152,6 +8181,13 @@ function validateBuiltSyncConfig(built) {
       });
     }
     namesById.set(rule.id, rule.name);
+    if (rule.then.kind === "transition" && (rule.then.direction ?? mergedOptions.defaultDirection) === "forward-only" && statusOrder.length > 0 && !statusOrderSet.has(rule.then.status)) {
+      issues.push({
+        level: "warning",
+        message: `Rule "${rule.name}" uses forward-only but target status "${rule.then.status}" is not in statusOrder`,
+        path: ["rules", index, "transitionTo"]
+      });
+    }
     for (const { field, key } of messageReferences(rule.then)) {
       if (!Object.hasOwn(built.messages, key)) {
         issues.push({
@@ -8245,10 +8281,14 @@ function compileConfig(built, validate = true) {
     String.raw`(?<![A-Za-z0-9])${projectKey}-\d+(?![0-9])`,
     "gi"
   );
+  const statusOrder = built.statusOrder ? [...built.statusOrder] : [];
+  const statusRank = new Map(statusOrder.map((status, index) => [status, index]));
   return {
     built: { ...built, options },
     projectKey: built.projectKey,
     options,
+    statusOrder,
+    statusRank,
     issueKeyPattern,
     deployJobPattern: built.deploy.jobNameRegex ? new RegExp(built.deploy.jobNameRegex) : null,
     deployEnvToStatus: built.deploy.environmentToJiraStatus,
@@ -8264,11 +8304,14 @@ function compileConfig(built, validate = true) {
 // lib/config/configFile.ts
 var import_yaml2 = __toESM(require_dist(), 1);
 import { readFileSync } from "node:fs";
-var TOP_KEYS = ["projectKey", "options", "messages", "deploy", "rules"];
+var TOP_KEYS = ["projectKey", "statusOrder", "options", "messages", "deploy", "rules"];
+var DIRECTION_VALUES = ["any", "forward-only"];
+var ISSUE_KEYS_MODES = ["head-only", "all-matching", "since-last-success"];
 var OPTION_TYPES = {
   resolveKeyFromCommitMessage: "boolean",
   processAllMatchingIssueKeys: "boolean",
   resolveKeysFromRecentCommits: "number",
+  defaultDirection: "direction",
   failOnJiraError: "boolean",
   skipMarker: "string-or-null",
   noTransitionMessageId: "string-or-null"
@@ -8282,7 +8325,9 @@ var RULE_KEYS = [
   "if",
   "ifJiraStatus",
   "unlessJiraStatus",
+  "issueKeys",
   ...ACTION_KEYS,
+  "direction",
   "via",
   "onNoTransition",
   "commentAfterSuccess",
@@ -8402,6 +8447,7 @@ function readConfig(raw, report) {
   const messages = readStringMap(raw.messages, ["messages"], report);
   const options = readOptions(raw.options, messages, report);
   const deploy = readDeploy(raw.deploy, report);
+  const statusOrder = readStatusOrder(raw.statusOrder, report);
   const rules = [];
   if (!Array.isArray(raw.rules) || raw.rules.length === 0) {
     report(["rules"], "rules must be a non-empty list");
@@ -8411,7 +8457,15 @@ function readConfig(raw, report) {
       if (rule) rules.push(rule);
     });
   }
-  return { projectKey, options, messages, deploy, rules };
+  return { projectKey, ...statusOrder ? { statusOrder } : {}, options, messages, deploy, rules };
+}
+function readStatusOrder(raw, report) {
+  if (raw == null) return void 0;
+  if (!Array.isArray(raw) || raw.length === 0 || !raw.every((item) => typeof item === "string" && item.trim())) {
+    report(["statusOrder"], "statusOrder must be a non-empty list of Jira status names");
+    return void 0;
+  }
+  return raw;
 }
 function readOptions(raw, messages, report) {
   const options = { ...DEFAULT_SYNC_OPTIONS };
@@ -8445,6 +8499,12 @@ function readOptions(raw, messages, report) {
           ["options", key],
           `options.${key} must be an integer from 0 to ${MAX_RECENT_COMMITS}`
         );
+      }
+    } else if (type === "direction") {
+      if (typeof value === "string" && DIRECTION_VALUES.includes(value)) {
+        writable[key] = value;
+      } else {
+        report(["options", key], `options.${key} must be one of ${DIRECTION_VALUES.join(", ")}`);
       }
     } else if (type === "string-list") {
       if (Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0)) {
@@ -8502,12 +8562,41 @@ function readRule(raw, index, report) {
   ]) {
     const value = raw[key];
     if (value === void 0) continue;
-    if (typeof value === "string" && value.trim()) conditions[field] = value;
-    else report([...path, key], `${label}: ${key} must be a Jira status name`);
+    const list = Array.isArray(value) ? value : [value];
+    if (list.length > 0 && list.every((v) => typeof v === "string" && v.trim())) {
+      const strings = list;
+      const parsed = strings.length === 1 ? strings[0] : strings;
+      if (field === "jiraStatusIs") conditions.jiraStatusIs = parsed;
+      else conditions.jiraStatusIsNot = parsed;
+    } else {
+      report([...path, key], `${label}: ${key} must be a Jira status name or a non-empty list of them`);
+    }
+  }
+  let issueKeys;
+  if (raw.issueKeys !== void 0) {
+    if (typeof raw.issueKeys === "string" && ISSUE_KEYS_MODES.includes(raw.issueKeys)) {
+      if (raw.issueKeys === "since-last-success" && kind !== "workflow_run") {
+        report(
+          [...path, "issueKeys"],
+          `${label}: issueKeys "since-last-success" only works on workflow_run rules`
+        );
+      } else {
+        issueKeys = raw.issueKeys;
+      }
+    } else {
+      report([...path, "issueKeys"], `${label}: issueKeys must be one of ${ISSUE_KEYS_MODES.join(", ")}`);
+    }
   }
   const step = readStep(raw, kind, path, label, report);
   if (!name || !step) return null;
-  return { id: `${kind}:${slugify(name)}`, name, event: kind, when: conditions, then: step };
+  return {
+    id: `${kind}:${slugify(name)}`,
+    name,
+    event: kind,
+    when: conditions,
+    then: step,
+    ...issueKeys ? { issueKeys } : {}
+  };
 }
 function readConditions(raw, event, rulePath, label, report) {
   const conditions = {};
@@ -8576,7 +8665,7 @@ function readStep(raw, event, path, label, report) {
     }
   };
   onlyWith("via", ["transitionTo"]);
-  for (const key of ["onNoTransition", "commentAfterSuccess", "commentWhenSkipped"]) {
+  for (const key of ["direction", "onNoTransition", "commentAfterSuccess", "commentWhenSkipped"]) {
     onlyWith(key, ["transitionTo", "deployToJiraStatus"]);
   }
   const extras = readExtras(raw, event, path, label, report);
@@ -8585,11 +8674,20 @@ function readStep(raw, event, path, label, report) {
     if (typeof raw.commentOnIssue === "boolean") commentOnIssue = raw.commentOnIssue;
     else report([...path, "commentOnIssue"], `${label}: commentOnIssue must be true or false`);
   }
+  let direction;
+  if (raw.direction !== void 0 && action !== "comment") {
+    if (typeof raw.direction === "string" && DIRECTION_VALUES.includes(raw.direction)) {
+      direction = raw.direction;
+    } else {
+      report([...path, "direction"], `${label}: direction must be one of ${DIRECTION_VALUES.join(", ")}`);
+    }
+  }
   if (action === "comment") {
     const messageKey = text("comment");
     return messageKey ? { kind: "comment", messageKey, commentOnIssue, extras } : null;
   }
   const options = {
+    ...direction ? { direction } : {},
     onNoTransition: text("onNoTransition"),
     commentAfterSuccess: text("commentAfterSuccess"),
     commentWhenSkipped: text("commentWhenSkipped"),
@@ -8688,6 +8786,7 @@ function parseGitHubEvent(eventName, payload) {
     return {
       kind: "workflow_run",
       workflowName: run2.name,
+      ...typeof run2.workflow_id === "number" ? { workflowId: run2.workflow_id } : {},
       runEvent: run2.event ?? "unknown",
       conclusion: run2.conclusion ?? null,
       headSha: run2.head_sha,
@@ -8814,6 +8913,7 @@ function contextFromParsed(parsed, repository) {
       return {
         event: "workflow_run",
         workflowName: parsed.workflowName,
+        ...parsed.workflowId !== void 0 ? { workflowId: parsed.workflowId } : {},
         runEvent: parsed.runEvent,
         conclusion: parsed.conclusion,
         headSha: parsed.headSha,
@@ -9071,6 +9171,49 @@ async function listRecentCommitsOnBranch(auth, shaOrBranch, options) {
     return { commits: [], ok: false };
   }
 }
+async function findPreviousSuccessfulRunSha(auth, params) {
+  const [owner, repo] = auth.repository.split("/");
+  if (!owner || !repo || !params.branch) return null;
+  const branchQuery = encodeURIComponent(params.branch);
+  const path = params.workflowId !== void 0 ? `/repos/${owner}/${repo}/actions/workflows/${params.workflowId}/runs?branch=${branchQuery}&status=success&per_page=20` : `/repos/${owner}/${repo}/actions/runs?branch=${branchQuery}&status=success&per_page=30`;
+  try {
+    const data = await githubApiGet(auth, path);
+    for (const run2 of data.workflow_runs ?? []) {
+      if (run2.id === params.excludeRunId) continue;
+      if (params.workflowId === void 0 && run2.name !== params.workflowName) continue;
+      if (run2.conclusion && run2.conclusion !== "success") continue;
+      if (run2.head_sha && run2.head_sha !== params.headSha) return run2.head_sha;
+    }
+    return null;
+  } catch (err) {
+    log.info(`Could not list previous successful runs for ${params.workflowName} on ${params.branch}`, err);
+    return null;
+  }
+}
+async function compareCommitsRange(auth, baseSha, headSha, options) {
+  const [owner, repo] = auth.repository.split("/");
+  if (!owner || !repo || options.limit <= 0) return { commits: [], ok: true };
+  try {
+    const data = await githubApiGet(
+      auth,
+      `/repos/${owner}/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
+    );
+    if (data.status && data.status !== "ahead" && data.status !== "identical") {
+      log.info(
+        `Compare ${baseSha.slice(0, 7)}...${headSha.slice(0, 7)} status is "${data.status}"; falling back`
+      );
+      return { commits: [], ok: false };
+    }
+    const items = (data.commits ?? []).slice(-options.limit).reverse();
+    return {
+      commits: items.map((item) => ({ sha: item.sha, message: item.commit?.message ?? "" })),
+      ok: true
+    };
+  } catch (err) {
+    log.info(`Could not compare ${baseSha.slice(0, 7)}...${headSha.slice(0, 7)}`, err);
+    return { commits: [], ok: false };
+  }
+}
 
 // lib/utils/formatMessage.ts
 function formatMessage(template, vars) {
@@ -9240,6 +9383,18 @@ function parseDeployEnvironment(jobs, headBranch, jobNamePattern, branchToEnv, v
   return Object.hasOwn(branchToEnv, branch) ? branchToEnv[branch] : null;
 }
 
+// lib/utils/statusDirection.ts
+function effectiveDirection(stepDirection, defaultDirection) {
+  return stepDirection ?? defaultDirection;
+}
+function isBackwardTransition(currentStatus, targetStatus, statusRank) {
+  if (!currentStatus) return false;
+  const fromRank = statusRank.get(currentStatus);
+  const toRank = statusRank.get(targetStatus);
+  if (fromRank === void 0 || toRank === void 0) return false;
+  return fromRank > toRank;
+}
+
 // lib/actions/commentScope.ts
 function commentAllowedForHeadScopedNoise(ctx) {
   if (!ctx.commentHeadKeysOnly) return true;
@@ -9284,6 +9439,13 @@ async function runDeployAction(step, ctx) {
   const target = ctx.compiled.deployEnvToStatus[deployEnv];
   if (!target) {
     log.info(`No Jira status mapped for deploy env ${deployEnv}`);
+    return "skipped";
+  }
+  const direction = effectiveDirection(step.direction, ctx.compiled.options.defaultDirection);
+  if (direction === "forward-only" && isBackwardTransition(ctx.jiraStatus, target, ctx.compiled.statusRank)) {
+    log.info(
+      `${ctx.issueKey}: skipping backward deploy ${deployEnv} (${ctx.jiraStatus} \u2192 ${target}, forward-only)`
+    );
     return "skipped";
   }
   const result = await transitionIssueToStatus(ctx.jira, ctx.issueKey, target, []);
@@ -9331,6 +9493,13 @@ async function commentWithKey2(step, ctx, messageKey, extra) {
   await postIssueComment(ctx, step, text, messageKey);
 }
 async function runTransitionAction(step, ctx) {
+  const direction = effectiveDirection(step.direction, ctx.compiled.options.defaultDirection);
+  if (direction === "forward-only" && isBackwardTransition(ctx.jiraStatus, step.status, ctx.compiled.statusRank)) {
+    log.info(
+      `${ctx.issueKey}: skipping backward move (${ctx.jiraStatus} \u2192 ${step.status}, forward-only)`
+    );
+    return "skipped";
+  }
   const result = await transitionIssueToStatus(ctx.jira, ctx.issueKey, step.status, step.via ?? []);
   if (!result.ok && result.reason === "no_transition") {
     const messageId = step.onNoTransition ?? ctx.compiled.options.noTransitionMessageId;
@@ -9616,9 +9785,66 @@ async function resolveIssueKeysForWorkflowRun(headSha, headBranch, repository, e
     headBranch,
     extractAll,
     options.resolveKeyFromCommitMessage,
-    false,
+    options.collectAll ?? false,
     { skipMarker: options.skipMarker, useBranchFallback: true }
   );
+}
+async function resolveIssueKeysSinceLastSuccess(headSha, headBranch, repository, run2, extractAll, options) {
+  const gh = readGitHubAuthFromEnv();
+  if (!gh) {
+    log.info("GITHUB_TOKEN not set; since-last-success issue key scan skipped");
+    return extractAll({ branch: headBranch });
+  }
+  const prevSha = await findPreviousSuccessfulRunSha(gh, {
+    workflowId: run2.workflowId,
+    workflowName: run2.workflowName,
+    branch: headBranch,
+    excludeRunId: run2.runId,
+    headSha
+  });
+  if (prevSha) {
+    const limit = Math.min(250, Math.max(options.resolveKeysFromRecentCommits || 100, 100));
+    const compared = await compareCommitsRange(gh, prevSha, headSha, { limit });
+    if (compared.ok && compared.commits.length > 0) {
+      log.info(
+        `Scanning ${compared.commits.length} commit(s) since previous successful ${run2.workflowName} (${prevSha.slice(0, 7)}...${headSha.slice(0, 7)}) on ${headBranch}`
+      );
+      const keys = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const commit of compared.commits) {
+        const provenance = await verifyCommitProvenance(commit.sha, repository);
+        if (!provenance.ok) continue;
+        const fromCommit = await keysForCommitSha(
+          commit.sha,
+          headBranch,
+          extractAll,
+          options.resolveKeyFromCommitMessage,
+          true,
+          {
+            skipMarker: options.skipMarker,
+            useBranchFallback: false,
+            knownCommitMessage: commit.message,
+            knownPullRequests: provenance.prs
+          }
+        );
+        for (const key of fromCommit) {
+          if (!seen.has(key)) {
+            seen.add(key);
+            keys.push(key);
+          }
+        }
+      }
+      return keys;
+    }
+  } else {
+    log.info(
+      `No previous successful ${run2.workflowName} run on ${headBranch}; falling back to head/recent key scan`
+    );
+  }
+  return resolveIssueKeysForWorkflowRun(headSha, headBranch, repository, extractAll, {
+    ...options,
+    collectAll: true
+  });
 }
 async function resolveIssueKeysForPush(headSha, branch, commitMessagesFromPayload, pushCommits, repository, extractAll, options) {
   if (shouldScanRecentCommits(options)) {
@@ -9682,7 +9908,7 @@ function matchLabels(pr, when) {
   }
   return true;
 }
-function conditionsMatch(when, ctx, jiraStatus) {
+function eventConditionsMatch(when, ctx) {
   if (ctx.event === "pull_request") {
     if (!matchValue(ctx.action, when.action)) return false;
     if (!matchValue(ctx.pr.merged, when.merged)) return false;
@@ -9740,9 +9966,22 @@ function conditionsMatch(when, ctx, jiraStatus) {
     if (!matchValue(ctx.environment, when.deploymentEnvironment)) return false;
     if (!matchValue(ctx.state, when.deploymentState)) return false;
   }
-  if (when.jiraStatusIs && jiraStatus !== when.jiraStatusIs) return false;
-  if (when.jiraStatusIsNot && jiraStatus === when.jiraStatusIsNot) return false;
   return true;
+}
+function jiraStatusMatches(when, jiraStatus) {
+  if (when.jiraStatusIs !== void 0) {
+    if (jiraStatus === null || !matchValue(jiraStatus, when.jiraStatusIs)) return false;
+  }
+  if (when.jiraStatusIsNot !== void 0) {
+    if (jiraStatus !== null && matchValue(jiraStatus, when.jiraStatusIsNot)) return false;
+  }
+  return true;
+}
+function conditionsMatch(when, ctx, jiraStatus) {
+  return eventConditionsMatch(when, ctx) && jiraStatusMatches(when, jiraStatus);
+}
+function eventMatchingRules(config, ctx) {
+  return config.rules.filter((rule) => rule.event === ctx.event && eventConditionsMatch(rule.when, ctx));
 }
 function findMatchingRule(config, ctx, jiraStatus) {
   for (const rule of config.rules) {
@@ -9841,12 +10080,13 @@ async function skipTextsForContext(ctx) {
       return [];
   }
 }
-function issueKeyResolveOptions(compiled, allowRecentCommitScan, headOnly = false) {
+function issueKeyResolveOptions(compiled, allowRecentCommitScan, headOnly = false, collectAll = false) {
   return {
     resolveKeyFromCommitMessage: compiled.options.resolveKeyFromCommitMessage,
     resolveKeysFromRecentCommits: headOnly ? 0 : compiled.options.resolveKeysFromRecentCommits,
     allowRecentCommitScan: headOnly ? false : allowRecentCommitScan,
-    skipMarker: compiled.options.skipMarker
+    skipMarker: compiled.options.skipMarker,
+    collectAll
   };
 }
 function allowRecentCommitScanForContext(ctx) {
@@ -9855,9 +10095,26 @@ function allowRecentCommitScanForContext(ctx) {
   if (ctx.event === "workflow_run") return ctx.runEvent === "push";
   return false;
 }
-async function resolveIssueKeys(compiled, ctx, headOnly = false) {
+async function resolveIssueKeys(compiled, ctx, opts = {}) {
+  const headOnly = opts.headOnly ?? false;
+  const sinceLastSuccess = opts.sinceLastSuccess ?? false;
+  const collectAll = opts.collectAll ?? false;
   const keyExtractor = createIssueKeyExtractor(compiled.issueKeyPattern);
   const allowRecent = allowRecentCommitScanForContext(ctx) && !headOnly;
+  if (ctx.event === "workflow_run" && sinceLastSuccess && !headOnly) {
+    return resolveIssueKeysSinceLastSuccess(
+      ctx.headSha,
+      ctx.headBranch,
+      ctx.repository,
+      {
+        workflowId: ctx.workflowId,
+        workflowName: ctx.workflowName,
+        runId: ctx.runId
+      },
+      (parts) => keyExtractor.extractAll(parts),
+      issueKeyResolveOptions(compiled, allowRecent, false, true)
+    );
+  }
   if (ctx.event === "workflow_run" || ctx.event === "check_suite" || ctx.event === "check_run" || ctx.event === "deployment_status") {
     const branch = ctx.event === "deployment_status" ? ctx.ref.replace(/^refs\/heads\//, "") : ctx.headBranch;
     return resolveIssueKeysForWorkflowRun(
@@ -9865,7 +10122,7 @@ async function resolveIssueKeys(compiled, ctx, headOnly = false) {
       branch,
       ctx.repository,
       (parts) => keyExtractor.extractAll(parts),
-      issueKeyResolveOptions(compiled, allowRecent, headOnly)
+      issueKeyResolveOptions(compiled, allowRecent, headOnly, collectAll)
     );
   }
   if (ctx.event === "push") {
@@ -9909,7 +10166,7 @@ ${ctx.pr.body ?? ""}`
   }
   return [];
 }
-async function syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly) {
+async function syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly, headOnlyPrimaryKey) {
   let jiraStatus;
   try {
     jiraStatus = await getIssueStatusName(jira, issueKey);
@@ -9923,6 +10180,10 @@ async function syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly) 
   const rule = findMatchingRule(compiled.built, ctx, jiraStatus);
   if (!rule) {
     log.info(`No rule matched (${ctx.event}) for ${issueKey}`);
+    return false;
+  }
+  if (rule.issueKeys === "head-only" && headOnlyPrimaryKey !== null && issueKey !== headOnlyPrimaryKey) {
+    log.info(`Skipping head-only rule "${rule.name}" for ${issueKey}`);
     return false;
   }
   if (rule.then.kind === "comment" && commentHeadKeysOnly && !commentHeadKeysOnly.has(issueKey)) {
@@ -9981,8 +10242,15 @@ async function runSyncForContext(compiled, eventCtx) {
       }
     }
   }
+  const candidateRules = eventMatchingRules(compiled.built, ctx);
+  const useSinceLastSuccess = ctx.event === "workflow_run" && candidateRules.some((r) => r.issueKeys === "since-last-success");
+  const allHeadOnly = candidateRules.length > 0 && candidateRules.every((r) => r.issueKeys === "head-only");
+  const anyAllMatching = candidateRules.some(
+    (r) => r.issueKeys === "all-matching" || r.issueKeys === "since-last-success"
+  );
+  const anyHeadOnly = candidateRules.some((r) => r.issueKeys === "head-only");
   const marker = compiled.options.skipMarker;
-  const perCommitSkipResolution = compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx);
+  const perCommitSkipResolution = useSinceLastSuccess || !allHeadOnly && compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx);
   if (marker && !perCommitSkipResolution) {
     const texts = await skipTextsForContext(ctx);
     if (texts.some((t) => textContainsSkipMarker(t, marker))) {
@@ -9990,13 +10258,17 @@ async function runSyncForContext(compiled, eventCtx) {
       return;
     }
   }
-  const issueKeys = await resolveIssueKeys(compiled, ctx);
+  const issueKeys = await resolveIssueKeys(compiled, ctx, {
+    headOnly: allHeadOnly,
+    sinceLastSuccess: useSinceLastSuccess,
+    collectAll: anyAllMatching || compiled.options.processAllMatchingIssueKeys
+  });
   if (issueKeys.length === 0) {
     log.info(`No ${compiled.projectKey} issue key for event`);
     return;
   }
   let keysToProcess = issueKeys;
-  const processAll = compiled.options.processAllMatchingIssueKeys || compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx);
+  const processAll = anyAllMatching || !allHeadOnly && (compiled.options.processAllMatchingIssueKeys || compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx));
   if (!processAll && keysToProcess.length > 1) {
     keysToProcess = [keysToProcess[0]];
   }
@@ -10004,9 +10276,11 @@ async function runSyncForContext(compiled, eventCtx) {
     `Issue keys for ${ctx.event} (${keysToProcess.length}${keysToProcess.length !== issueKeys.length ? ` of ${issueKeys.length}` : ""}): ${keysToProcess.join(", ")}`
   );
   let commentHeadKeysOnly = null;
-  if (perCommitSkipResolution && keysToProcess.length > 1 && compiled.options.resolveKeysFromRecentCommits > 0) {
-    const headKeys = await resolveIssueKeys(compiled, ctx, true);
+  let headOnlyPrimaryKey = null;
+  if (keysToProcess.length > 1 && (perCommitSkipResolution || anyHeadOnly)) {
+    const headKeys = await resolveIssueKeys(compiled, ctx, { headOnly: true });
     commentHeadKeysOnly = new Set(headKeys);
+    headOnlyPrimaryKey = headKeys[0] ?? "";
     if (headKeys.length > 0) {
       log.info(`Jira comments (comment rules and skipped/no-transition) use head key(s): ${headKeys.join(", ")}`);
     }
@@ -10024,8 +10298,11 @@ async function runSyncForContext(compiled, eventCtx) {
   let failed = 0;
   for (const issueKey of keysToProcess) {
     try {
-      if (await syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly)) matched += 1;
-      else noRule += 1;
+      if (await syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly, headOnlyPrimaryKey)) {
+        matched += 1;
+      } else {
+        noRule += 1;
+      }
     } catch (err) {
       if (err instanceof JiraIssueNotFoundError) {
         log.info(`Issue ${issueKey} not found; skipping`);

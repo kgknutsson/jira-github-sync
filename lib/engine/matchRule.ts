@@ -35,12 +35,8 @@ function matchLabels(pr: PullRequestRef, when: RuleConditions): boolean {
   return true;
 }
 
-/** Returns whether `when` conditions match the given event and Jira column. */
-export function conditionsMatch(
-  when: RuleConditions,
-  ctx: SyncEventContext,
-  jiraStatus: string | null
-): boolean {
+/** Returns whether the non-Jira event conditions on `when` match `ctx`. */
+export function eventConditionsMatch(when: RuleConditions, ctx: SyncEventContext): boolean {
   if (ctx.event === 'pull_request') {
     if (!matchValue(ctx.action, when.action)) return false;
     if (!matchValue(ctx.pr.merged, when.merged)) return false;
@@ -111,10 +107,32 @@ export function conditionsMatch(
     if (!matchValue(ctx.state, when.deploymentState)) return false;
   }
 
-  if (when.jiraStatusIs && jiraStatus !== when.jiraStatusIs) return false;
-  if (when.jiraStatusIsNot && jiraStatus === when.jiraStatusIsNot) return false;
-
   return true;
+}
+
+/** Returns whether `ifJiraStatus` / `unlessJiraStatus` match the issue's current Jira column. */
+export function jiraStatusMatches(when: RuleConditions, jiraStatus: string | null): boolean {
+  if (when.jiraStatusIs !== undefined) {
+    if (jiraStatus === null || !matchValue(jiraStatus, when.jiraStatusIs)) return false;
+  }
+  if (when.jiraStatusIsNot !== undefined) {
+    if (jiraStatus !== null && matchValue(jiraStatus, when.jiraStatusIsNot)) return false;
+  }
+  return true;
+}
+
+/** Returns whether `when` conditions match the given event and Jira column. */
+export function conditionsMatch(
+  when: RuleConditions,
+  ctx: SyncEventContext,
+  jiraStatus: string | null
+): boolean {
+  return eventConditionsMatch(when, ctx) && jiraStatusMatches(when, jiraStatus);
+}
+
+/** Every rule whose event type and non-Jira event conditions match `ctx`. */
+export function eventMatchingRules(config: BuiltSyncConfig, ctx: SyncEventContext): SyncRule[] {
+  return config.rules.filter((rule) => rule.event === ctx.event && eventConditionsMatch(rule.when, ctx));
 }
 
 /** First rule in config order whose event and conditions match (or `null`). */

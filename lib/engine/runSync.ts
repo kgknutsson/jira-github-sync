@@ -22,11 +22,12 @@ import { executeAction } from '../actions/executeAction';
 import {
   resolveIssueKeysForPush,
   resolveIssueKeysForWorkflowRun,
+  resolveIssueKeysSinceLastSuccess,
 } from '../actions/issueKeyResolution';
 import type { CompiledSyncConfig } from '../config/compileConfig';
 import { createIssueKeyExtractor, textContainsSkipMarker } from '../utils/issueKey';
 import { log } from '../utils/logger';
-import { findMatchingRule } from './matchRule';
+import { eventMatchingRules, findMatchingRule } from './matchRule';
 import type {
   CheckRunContext,
   CheckSuiteContext,
@@ -143,13 +144,15 @@ async function skipTextsForContext(ctx: SyncEventContext): Promise<string[]> {
 function issueKeyResolveOptions(
   compiled: CompiledSyncConfig,
   allowRecentCommitScan: boolean,
-  headOnly = false
+  headOnly = false,
+  collectAll = false
 ) {
   return {
     resolveKeyFromCommitMessage: compiled.options.resolveKeyFromCommitMessage,
     resolveKeysFromRecentCommits: headOnly ? 0 : compiled.options.resolveKeysFromRecentCommits,
     allowRecentCommitScan: headOnly ? false : allowRecentCommitScan,
     skipMarker: compiled.options.skipMarker,
+    collectAll,
   };
 }
 
@@ -164,10 +167,28 @@ function allowRecentCommitScanForContext(ctx: SyncEventContext): boolean {
 async function resolveIssueKeys(
   compiled: CompiledSyncConfig,
   ctx: SyncEventContext,
-  headOnly = false
+  opts: { headOnly?: boolean; sinceLastSuccess?: boolean; collectAll?: boolean } = {}
 ): Promise<string[]> {
+  const headOnly = opts.headOnly ?? false;
+  const sinceLastSuccess = opts.sinceLastSuccess ?? false;
+  const collectAll = opts.collectAll ?? false;
   const keyExtractor = createIssueKeyExtractor(compiled.issueKeyPattern);
   const allowRecent = allowRecentCommitScanForContext(ctx) && !headOnly;
+
+  if (ctx.event === 'workflow_run' && sinceLastSuccess && !headOnly) {
+    return resolveIssueKeysSinceLastSuccess(
+      ctx.headSha,
+      ctx.headBranch,
+      ctx.repository,
+      {
+        workflowId: ctx.workflowId,
+        workflowName: ctx.workflowName,
+        runId: ctx.runId,
+      },
+      (parts) => keyExtractor.extractAll(parts),
+      issueKeyResolveOptions(compiled, allowRecent, false, true)
+    );
+  }
 
   if (
     ctx.event === 'workflow_run' ||
@@ -184,7 +205,7 @@ async function resolveIssueKeys(
       branch,
       ctx.repository,
       (parts) => keyExtractor.extractAll(parts),
-      issueKeyResolveOptions(compiled, allowRecent, headOnly)
+      issueKeyResolveOptions(compiled, allowRecent, headOnly, collectAll)
     );
   }
 
@@ -240,7 +261,9 @@ async function syncOneIssue(
   jira: NonNullable<ReturnType<typeof readJiraConfigFromEnv>>,
   issueKey: string,
   /** When set, comment-only rules and head-scoped noise comments use these keys only. */
-  commentHeadKeysOnly: Set<string> | null
+  commentHeadKeysOnly: Set<string> | null,
+  /** First head key for enforcing per-rule `issueKeys: 'head-only'` when multiple keys are scanned. */
+  headOnlyPrimaryKey: string | null
 ): Promise<boolean> {
   let jiraStatus: string | null;
   try {
@@ -256,6 +279,15 @@ async function syncOneIssue(
   const rule = findMatchingRule(compiled.built, ctx, jiraStatus);
   if (!rule) {
     log.info(`No rule matched (${ctx.event}) for ${issueKey}`);
+    return false;
+  }
+
+  if (
+    rule.issueKeys === 'head-only' &&
+    headOnlyPrimaryKey !== null &&
+    issueKey !== headOnlyPrimaryKey
+  ) {
+    log.info(`Skipping head-only rule "${rule.name}" for ${issueKey}`);
     return false;
   }
 
@@ -337,9 +369,22 @@ export async function runSyncForContext(
     }
   }
 
+  const candidateRules = eventMatchingRules(compiled.built, ctx);
+  const useSinceLastSuccess =
+    ctx.event === 'workflow_run' && candidateRules.some((r) => r.issueKeys === 'since-last-success');
+  const allHeadOnly =
+    candidateRules.length > 0 && candidateRules.every((r) => r.issueKeys === 'head-only');
+  const anyAllMatching = candidateRules.some(
+    (r) => r.issueKeys === 'all-matching' || r.issueKeys === 'since-last-success'
+  );
+  const anyHeadOnly = candidateRules.some((r) => r.issueKeys === 'head-only');
+
   const marker = compiled.options.skipMarker;
   const perCommitSkipResolution =
-    compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx);
+    useSinceLastSuccess ||
+    (!allHeadOnly &&
+      compiled.options.resolveKeysFromRecentCommits > 0 &&
+      allowRecentCommitScanForContext(ctx));
   if (marker && !perCommitSkipResolution) {
     const texts = await skipTextsForContext(ctx);
     if (texts.some((t) => textContainsSkipMarker(t, marker))) {
@@ -348,7 +393,11 @@ export async function runSyncForContext(
     }
   }
 
-  const issueKeys = await resolveIssueKeys(compiled, ctx);
+  const issueKeys = await resolveIssueKeys(compiled, ctx, {
+    headOnly: allHeadOnly,
+    sinceLastSuccess: useSinceLastSuccess,
+    collectAll: anyAllMatching || compiled.options.processAllMatchingIssueKeys,
+  });
 
   if (issueKeys.length === 0) {
     log.info(`No ${compiled.projectKey} issue key for event`);
@@ -357,8 +406,11 @@ export async function runSyncForContext(
 
   let keysToProcess = issueKeys;
   const processAll =
-    compiled.options.processAllMatchingIssueKeys ||
-    (compiled.options.resolveKeysFromRecentCommits > 0 && allowRecentCommitScanForContext(ctx));
+    anyAllMatching ||
+    (!allHeadOnly &&
+      (compiled.options.processAllMatchingIssueKeys ||
+        (compiled.options.resolveKeysFromRecentCommits > 0 &&
+          allowRecentCommitScanForContext(ctx))));
   if (!processAll && keysToProcess.length > 1) {
     keysToProcess = [keysToProcess[0]!];
   }
@@ -368,13 +420,11 @@ export async function runSyncForContext(
   );
 
   let commentHeadKeysOnly: Set<string> | null = null;
-  if (
-    perCommitSkipResolution &&
-    keysToProcess.length > 1 &&
-    compiled.options.resolveKeysFromRecentCommits > 0
-  ) {
-    const headKeys = await resolveIssueKeys(compiled, ctx, true);
+  let headOnlyPrimaryKey: string | null = null;
+  if (keysToProcess.length > 1 && (perCommitSkipResolution || anyHeadOnly)) {
+    const headKeys = await resolveIssueKeys(compiled, ctx, { headOnly: true });
     commentHeadKeysOnly = new Set(headKeys);
+    headOnlyPrimaryKey = headKeys[0] ?? '';
     if (headKeys.length > 0) {
       log.info(`Jira comments (comment rules and skipped/no-transition) use head key(s): ${headKeys.join(', ')}`);
     }
@@ -396,8 +446,11 @@ export async function runSyncForContext(
 
   for (const issueKey of keysToProcess) {
     try {
-      if (await syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly)) matched += 1;
-      else noRule += 1;
+      if (await syncOneIssue(compiled, ctx, jira, issueKey, commentHeadKeysOnly, headOnlyPrimaryKey)) {
+        matched += 1;
+      } else {
+        noRule += 1;
+      }
     } catch (err) {
       if (err instanceof JiraIssueNotFoundError) {
         log.info(`Issue ${issueKey} not found; skipping`);

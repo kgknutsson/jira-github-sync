@@ -17,10 +17,29 @@ Every run validates the file and fails with an annotation on the offending line 
 | Key | Required | Purpose |
 | --- | -------- | ------- |
 | `projectKey` | yes | Jira project key in capitals; issue keys look like `PROJ-123` |
+| `statusOrder` | no | Ordered list of Jira workflow statuses from earliest to latest (required when using `direction: forward-only` or `options.defaultDirection: forward-only`) |
 | `options` | no | Runtime behavior (below) |
 | `messages` | no | Comment templates by id |
 | `deploy` | for deploy rules | Maps deploy runs to Jira statuses |
 | `rules` | yes | The rules, checked top to bottom |
+
+## `statusOrder`
+
+Optional ordered progression of your Jira statuses from earliest to latest:
+
+```yaml
+statusOrder:
+  - Ready for Development
+  - In Progress
+  - In Review
+  - Deployed (Dev)
+  - Deployed (Test)
+  - User Testing
+  - Deployed (Prod)
+  - Done
+```
+
+When a transition or deploy rule runs with `direction: forward-only` (or `options.defaultDirection: forward-only`), the action compares the issue's current status rank against the target status rank and skips any backward move. Issues currently in a status **not** listed in `statusOrder` (such as `Backlog` or `Planning`) are still allowed to transition forward into the ordered pipeline.
 
 ## `options`
 
@@ -32,6 +51,7 @@ Every run validates the file and fails with an annotation on the offending line 
 | `failOnJiraError` | `true` | Fail the job on Jira API errors (issues that do not exist are always skipped) |
 | `skipMarker` | `'[skip-jira]'` | Skip events whose PR, commit or comment text contains this (case-insensitive); `null` disables. Keep the quotes: unquoted `[skip-jira]` is a YAML list |
 | `noTransitionMessageId` | `noTransition` if that message exists | Message posted when Jira has no transition to a rule's target status; `null` posts nothing (only if the rule has `commentOnIssue: true`) |
+| `defaultDirection` | `'any'` | Default direction for all `transitionTo` and `deployToJiraStatus` rules: `'any'` or `'forward-only'` (requires `statusOrder`). Individual rules can override with `direction` |
 
 ## Per-rule comments (`commentOnIssue`)
 
@@ -130,12 +150,14 @@ rules:
 | `name` | Unique label, shown in the job log |
 | `when` | GitHub event (see [Events and conditions](#events-and-conditions)) |
 | `if` | Conditions on the event; all must match. A value can be a list, meaning "any of" |
-| `ifJiraStatus` / `unlessJiraStatus` | Only when / unless the issue is currently in this Jira status |
+| `ifJiraStatus` / `unlessJiraStatus` | Only when / unless the issue is currently in this Jira status (a single status name or a list of status names) |
 | **one action** | |
 | `transitionTo` | Move the issue to this exact Jira status |
 | `deployToJiraStatus: true` | `workflow_run` only: move the issue to the status mapped for the deployed environment |
 | `comment` | Post this message |
 | **options** | |
+| `direction` | `transitionTo` / `deployToJiraStatus` only: `'any'` or `'forward-only'` (overrides `options.defaultDirection`; `'forward-only'` requires `statusOrder`) |
+| `issueKeys` | Override which issue keys this rule processes: `'head-only'` (primary/head key only), `'all-matching'` (all keys on the event), or `'since-last-success'` (`workflow_run` only: commits in `prevSuccessSha...headSha` for the same workflow & branch; needs `actions: read`) |
 | `via` | `transitionTo` only: transition names to prefer when several lead to the status |
 | `onNoTransition` | Message when no transition leads to the status (overrides `noTransitionMessageId`) |
 | `commentAfterSuccess` | Message after a successful transition |
@@ -328,11 +350,11 @@ Before syncing, the action compares the workflow file that runs it with your rul
 - a rule's event is not a trigger, or the trigger's `types` miss an `action` a rule matches;
 - a `workflow` name is missing from `on.workflow_run.workflows`;
 - `workflow_run` rules exist but the job does not skip runs from forks;
-- the job's permissions lack `pull-requests: read` (PR lookups) or `actions: read` (deploy job names).
+- the job's permissions lack `pull-requests: read` (PR lookups) or `actions: read` (deploy job names and `issueKeys: since-last-success`).
 
 It also fails when a `deployToJiraStatus` rule has no usable `deploy` map. Run it with `validate-only: true`, or locally:
 
 ```bash
-npx -y https://github.com/kgknutsson/jira-github-sync/archive/refs/tags/v1.0.9.tar.gz validate .github/jira-sync.config.yml --workflow .github/workflows/jira-sync.yml
+npx -y https://github.com/kgknutsson/jira-github-sync/archive/refs/tags/v1.1.0.tar.gz validate .github/jira-sync.config.yml --workflow .github/workflows/jira-sync.yml
 # add --preflight with JIRA_BASE_URL, JIRA_USER_EMAIL and JIRA_API_TOKEN set to check status names in Jira
 ```

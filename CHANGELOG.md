@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0 — 2026-12-16
+
+### Added
+
+- **`statusOrder`, `options.defaultDirection`, and per-rule `direction` (`any` | `forward-only`)**: declare your Jira workflow progression once in `statusOrder` and prevent backward status regressions (for example a re-run `dev` deploy moving a ticket back from `Deployed (Test)` or `Done`). Explicit rework rules (like PR changes requested or failed Quality Gate) can override with `direction: any`.
+- **Per-rule `issueKeys` (`head-only` | `all-matching` | `since-last-success`)**:
+  - `since-last-success` (on `workflow_run`): queries GitHub for the previous successful run of the same workflow on the same branch and compares `prevSuccessSha...headSha`, moving **only** the tickets actually shipped since the last successful deploy (no stale commits from earlier releases, and catches every ticket even when earlier deploys were cancelled or failed). Falls back to normal commit resolution on first deploy or non-linear history.
+  - `all-matching`: processes every matched issue key on the event for that rule (for example a release/promotion PR listing multiple tickets) without enabling `options.processAllMatchingIssueKeys` globally.
+  - `head-only`: restricts a rule to the primary/head issue key even when another rule on the same event scans multiple commits.
+- **Array support for `ifJiraStatus` and `unlessJiraStatus`**: accept a single status string or a list of status names (`ifJiraStatus: [In Review, In Progress]`, `unlessJiraStatus: [Done, CANCELLED]`).
+- **Validation, preflight & workflow audit coverage**: `validate` checks `statusOrder` duplicates, requires `statusOrder` whenever `forward-only` is used, warns when a `forward-only` target status is outside `statusOrder`, verifies `statusOrder` and array status filters in `--preflight`, and warns when `since-last-success` lacks `actions: read`.
+
 ## 1.0.9 — 2026-10-26
 
 ### Fixed

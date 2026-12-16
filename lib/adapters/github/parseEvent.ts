@@ -13,6 +13,7 @@ type WorkflowRunPayload = {
   head_branch: string | null;
   html_url: string;
   id: number;
+  workflow_id?: number;
 };
 
 type PullRequestPayload = {
@@ -63,6 +64,7 @@ export type ParsedGitHubEvent =
   | {
       kind: 'workflow_run';
       workflowName: string;
+      workflowId?: number;
       runEvent: string;
       conclusion: string | null;
       headSha: string;
@@ -165,6 +167,7 @@ export function parseGitHubEvent(eventName: string, payload: unknown): ParsedGit
     return {
       kind: 'workflow_run',
       workflowName: run.name,
+      ...(typeof run.workflow_id === 'number' ? { workflowId: run.workflow_id } : {}),
       runEvent: run.event ?? 'unknown',
       conclusion: run.conclusion ?? null,
       headSha: run.head_sha,

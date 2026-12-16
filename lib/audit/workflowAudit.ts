@@ -61,28 +61,33 @@ function auditMultiIssueCommentFanOut(built: BuiltSyncConfig): AuditFinding[] {
   const scanLimit = built.options.resolveKeysFromRecentCommits;
   const processAll = built.options.processAllMatchingIssueKeys;
 
-  if (scanLimit > 0) {
-    for (const rule of built.rules) {
-      if (!ruleOnPushWorkflowRun(rule)) continue;
+  for (const rule of built.rules) {
+    const scansMany =
+      rule.issueKeys === 'since-last-success' ||
+      (rule.issueKeys !== 'head-only' && scanLimit > 0 && ruleOnPushWorkflowRun(rule));
+    if (scansMany) {
       const step = rule.then;
-      if (step.kind === 'comment') continue;
-      if (!transitionOrDeployStep(step)) continue;
-      if (ruleAllowsComments(step) && step.commentAfterSuccess) {
-        findings.push({
-          level: 'warning',
-          message: `Rule "${rule.name}" may post commentAfterSuccess on each issue updated by recent-commit scanning (up to ${scanLimit} commits)`,
-        });
+      if (step.kind !== 'comment' && transitionOrDeployStep(step)) {
+        if (ruleAllowsComments(step) && step.commentAfterSuccess) {
+          const scope =
+            rule.issueKeys === 'since-last-success'
+              ? 'since-last-success scanning'
+              : `recent-commit scanning (up to ${scanLimit} commits)`;
+          findings.push({
+            level: 'warning',
+            message: `Rule "${rule.name}" may post commentAfterSuccess on each issue updated by ${scope}`,
+          });
+        }
       }
     }
-  }
 
-  if (processAll) {
-    for (const rule of built.rules) {
-      if (rule.then.kind !== 'comment') continue;
+    const fanOutAll =
+      rule.issueKeys === 'all-matching' || (rule.issueKeys !== 'head-only' && processAll);
+    if (fanOutAll && rule.then.kind === 'comment') {
       if (rule.event === 'pull_request' || rule.event === 'pull_request_review' || rule.event === 'issue_comment') {
         findings.push({
           level: 'warning',
-          message: `Rule "${rule.name}" posts a comment for every issue key in the ${rule.event} text (processAllMatchingIssueKeys is enabled)`,
+          message: `Rule "${rule.name}" posts a comment for every issue key in the ${rule.event} text`,
         });
       }
     }
@@ -272,10 +277,15 @@ export function auditWorkflow(
       message: 'Grant pull-requests: read so the action can find the PR (and issue key) for commits and comments',
     });
   }
-  if (built.rules.some((rule) => rule.then.kind === 'deploy') && grants(permissions, 'actions') === false) {
+  if (
+    (built.rules.some((rule) => rule.then.kind === 'deploy') ||
+      built.rules.some((rule) => rule.issueKeys === 'since-last-success')) &&
+    grants(permissions, 'actions') === false
+  ) {
     findings.push({
       level: 'warning',
-      message: 'Grant actions: read so deploy rules can read job names (otherwise only the branch map is used)',
+      message:
+        'Grant actions: read so deploy and since-last-success rules can read workflow runs and job names',
     });
   }
   return findings;

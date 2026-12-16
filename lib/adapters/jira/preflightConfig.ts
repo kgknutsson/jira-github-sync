@@ -9,12 +9,19 @@ import { listProjectStatusNames } from './client';
 
 export type JiraPreflightIssue = { level: 'error' | 'warning'; message: string };
 
-/** Every Jira status the config refers to (deploy map, status filters, transition targets). */
+function addStatuses(names: Set<string>, value: string | readonly string[] | undefined): void {
+  if (!value) return;
+  if (typeof value === 'string') names.add(value);
+  else for (const item of value) names.add(item);
+}
+
+/** Every Jira status the config refers to (statusOrder, deploy map, status filters, transition targets). */
 export function jiraStatusNamesFromConfig(built: BuiltSyncConfig): string[] {
   const names = new Set(Object.values(built.deploy.environmentToJiraStatus));
+  for (const status of built.statusOrder ?? []) names.add(status);
   for (const rule of built.rules) {
-    if (rule.when.jiraStatusIs) names.add(rule.when.jiraStatusIs);
-    if (rule.when.jiraStatusIsNot) names.add(rule.when.jiraStatusIsNot);
+    addStatuses(names, rule.when.jiraStatusIs);
+    addStatuses(names, rule.when.jiraStatusIsNot);
     if (rule.then.kind === 'transition') names.add(rule.then.status);
   }
   return [...names].sort();

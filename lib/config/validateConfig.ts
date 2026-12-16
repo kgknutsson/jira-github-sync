@@ -44,6 +44,35 @@ export function validateBuiltSyncConfig(built: BuiltSyncConfig): ConfigValidatio
     issues.push({ level: 'error', message: 'No rules defined', path: ['rules'] });
   }
 
+  const statusOrder = built.statusOrder ?? [];
+  const statusOrderSet = new Set<string>();
+  statusOrder.forEach((status, index) => {
+    if (statusOrderSet.has(status)) {
+      issues.push({
+        level: 'error',
+        message: `statusOrder lists "${status}" more than once`,
+        path: ['statusOrder', index],
+      });
+    }
+    statusOrderSet.add(status);
+  });
+
+  const mergedOptions = { ...DEFAULT_SYNC_OPTIONS, ...built.options };
+  const usesForwardOnly =
+    mergedOptions.defaultDirection === 'forward-only' ||
+    built.rules.some(
+      (rule) =>
+        (rule.then.kind === 'transition' || rule.then.kind === 'deploy') &&
+        rule.then.direction === 'forward-only'
+    );
+  if (usesForwardOnly && statusOrder.length === 0) {
+    issues.push({
+      level: 'error',
+      message: 'forward-only transitions require a top-level statusOrder list',
+      path: mergedOptions.defaultDirection === 'forward-only' ? ['options', 'defaultDirection'] : ['statusOrder'],
+    });
+  }
+
   const namesById = new Map<string, string>();
   built.rules.forEach((rule, index) => {
     const other = namesById.get(rule.id);
@@ -55,6 +84,19 @@ export function validateBuiltSyncConfig(built: BuiltSyncConfig): ConfigValidatio
       });
     }
     namesById.set(rule.id, rule.name);
+
+    if (
+      rule.then.kind === 'transition' &&
+      (rule.then.direction ?? mergedOptions.defaultDirection) === 'forward-only' &&
+      statusOrder.length > 0 &&
+      !statusOrderSet.has(rule.then.status)
+    ) {
+      issues.push({
+        level: 'warning',
+        message: `Rule "${rule.name}" uses forward-only but target status "${rule.then.status}" is not in statusOrder`,
+        path: ['rules', index, 'transitionTo'],
+      });
+    }
 
     for (const { field, key } of messageReferences(rule.then)) {
       if (!Object.hasOwn(built.messages, key)) {

@@ -7,6 +7,7 @@ import { transitionIssueToStatus } from '../adapters/jira/client';
 import { actionTemplateVars } from '../utils/actionTemplateVars';
 import { formatMessage } from '../utils/formatMessage';
 import { log } from '../utils/logger';
+import { effectiveDirection, isBackwardTransition } from '../utils/statusDirection';
 import type { TransitionStep } from '../config/types';
 import { commentAllowedForHeadScopedNoise } from './commentScope';
 import { postIssueComment } from './postIssueComment';
@@ -31,6 +32,17 @@ export async function runTransitionAction(
   step: TransitionStep,
   ctx: ActionContext
 ): Promise<ActionResult> {
+  const direction = effectiveDirection(step.direction, ctx.compiled.options.defaultDirection);
+  if (
+    direction === 'forward-only' &&
+    isBackwardTransition(ctx.jiraStatus, step.status, ctx.compiled.statusRank)
+  ) {
+    log.info(
+      `${ctx.issueKey}: skipping backward move (${ctx.jiraStatus} → ${step.status}, forward-only)`
+    );
+    return 'skipped';
+  }
+
   const result = await transitionIssueToStatus(ctx.jira, ctx.issueKey, step.status, step.via ?? []);
 
   if (!result.ok && result.reason === 'no_transition') {
