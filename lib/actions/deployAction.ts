@@ -9,6 +9,7 @@ import { actionTemplateVars } from '../utils/actionTemplateVars';
 import { parseDeployEnvironment } from '../utils/deployEnvironment';
 import { formatMessage } from '../utils/formatMessage';
 import { log } from '../utils/logger';
+import { effectiveDirection, isBackwardTransition } from '../utils/statusDirection';
 import type { DeployTransitionStep } from '../config/types';
 import { commentAllowedForHeadScopedNoise } from './commentScope';
 import { postIssueComment } from './postIssueComment';
@@ -65,6 +66,17 @@ export async function runDeployAction(
   const target = ctx.compiled.deployEnvToStatus[deployEnv];
   if (!target) {
     log.info(`No Jira status mapped for deploy env ${deployEnv}`);
+    return 'skipped';
+  }
+
+  const direction = effectiveDirection(step.direction, ctx.compiled.options.defaultDirection);
+  if (
+    direction === 'forward-only' &&
+    isBackwardTransition(ctx.jiraStatus, target, ctx.compiled.statusRank)
+  ) {
+    log.info(
+      `${ctx.issueKey}: skipping backward deploy ${deployEnv} (${ctx.jiraStatus} → ${target}, forward-only)`
+    );
     return 'skipped';
   }
 

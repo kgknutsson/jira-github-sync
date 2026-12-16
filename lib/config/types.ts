@@ -48,12 +48,20 @@ export type JiraStepExtras = {
   fields?: Record<string, string>;
 };
 
+/** Whether a transition/deploy rule can move issues backwards along `statusOrder`. */
+export type TransitionDirection = 'any' | 'forward-only';
+
+/** Per-rule issue-key resolution scope override. */
+export type RuleIssueKeysMode = 'head-only' | 'all-matching' | 'since-last-success';
+
 /** Rule action: move the issue to a named Jira status. */
 export type TransitionStep = RuleCommentToggle & {
   kind: 'transition';
   status: string;
   /** Transition names to prefer when several lead to `status`. */
   via?: readonly string[];
+  /** Override `options.defaultDirection` for this step. */
+  direction?: TransitionDirection;
   /** Overrides {@link SyncOptions.noTransitionMessageId} for this step only. */
   onNoTransition?: string;
   commentAfterSuccess?: string;
@@ -64,6 +72,8 @@ export type TransitionStep = RuleCommentToggle & {
 /** Rule action: infer the deploy environment from the workflow run and move the issue. */
 export type DeployTransitionStep = RuleCommentToggle & {
   kind: 'deploy';
+  /** Override `options.defaultDirection` for this step. */
+  direction?: TransitionDirection;
   onNoTransition?: string;
   commentAfterSuccess?: string;
   commentWhenSkipped?: string;
@@ -93,10 +103,10 @@ export type RuleConditions = {
   draft?: boolean;
   /** pull_request.state (open vs closed) */
   prState?: string | readonly string[];
-  /** `ifJiraStatus` in the rules file */
-  jiraStatusIs?: string;
-  /** `unlessJiraStatus` in the rules file */
-  jiraStatusIsNot?: string;
+  /** `ifJiraStatus` in the rules file (exact status or list of statuses) */
+  jiraStatusIs?: string | readonly string[];
+  /** `unlessJiraStatus` in the rules file (exact status or list of statuses) */
+  jiraStatusIsNot?: string | readonly string[];
   /** PR base branch (pull_request, review, PR comment) or merge_group base branch */
   baseRef?: string | readonly string[];
   /** PR head branch, push branch, or merge_group head branch */
@@ -126,11 +136,15 @@ export type SyncRule = {
   event: GitHubEventKind;
   when: RuleConditions;
   then: RuleStep;
+  /** Optional per-rule override for issue-key collection scope. */
+  issueKeys?: RuleIssueKeysMode;
 };
 
 /** A loaded and validated rules file. */
 export type BuiltSyncConfig = {
   projectKey: string;
+  /** Optional ordered Jira workflow statuses (earliest → latest) used by `forward-only` rules. */
+  statusOrder?: readonly string[];
   messages: Record<string, string>;
   deploy: DeployMeta;
   rules: SyncRule[];

@@ -4,6 +4,8 @@
  * @module actions/issueKeyResolution
  */
 import {
+  compareCommitsRange,
+  findPreviousSuccessfulRunSha,
   findPullRequestsForCommit,
   findPullRequestsForCommitBestEffort,
   getCommitMessage,
@@ -27,6 +29,8 @@ type ResolveOptions = {
   resolveKeysFromRecentCommits: number;
   allowRecentCommitScan: boolean;
   skipMarker: string | null;
+  /** When true, collect every key from the head commit + linked PRs instead of stopping at the first. */
+  collectAll?: boolean;
 };
 
 function shouldScanRecentCommits(options: ResolveOptions): boolean {
@@ -296,9 +300,82 @@ export async function resolveIssueKeysForWorkflowRun(
     headBranch,
     extractAll,
     options.resolveKeyFromCommitMessage,
-    false,
+    options.collectAll ?? false,
     { skipMarker: options.skipMarker, useBranchFallback: true }
   );
+}
+
+/**
+ * Resolves all issue keys from commits between the previous successful run of the same workflow
+ * on `headBranch` and `headSha` (inclusive). Falls back cleanly to recent-commit scan or head
+ * commit + linked PRs when no previous successful run exists or GitHub compare cannot diff them.
+ */
+export async function resolveIssueKeysSinceLastSuccess(
+  headSha: string,
+  headBranch: string,
+  repository: string,
+  run: { workflowId?: number; workflowName: string; runId: number },
+  extractAll: (parts: IssueKeyParts) => string[],
+  options: ResolveOptions
+): Promise<string[]> {
+  const gh = readGitHubAuthFromEnv();
+  if (!gh) {
+    log.info('GITHUB_TOKEN not set; since-last-success issue key scan skipped');
+    return extractAll({ branch: headBranch });
+  }
+
+  const prevSha = await findPreviousSuccessfulRunSha(gh, {
+    workflowId: run.workflowId,
+    workflowName: run.workflowName,
+    branch: headBranch,
+    excludeRunId: run.runId,
+    headSha,
+  });
+
+  if (prevSha) {
+    const limit = Math.min(250, Math.max(options.resolveKeysFromRecentCommits || 100, 100));
+    const compared = await compareCommitsRange(gh, prevSha, headSha, { limit });
+    if (compared.ok && compared.commits.length > 0) {
+      log.info(
+        `Scanning ${compared.commits.length} commit(s) since previous successful ${run.workflowName} (${prevSha.slice(0, 7)}...${headSha.slice(0, 7)}) on ${headBranch}`
+      );
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      for (const commit of compared.commits) {
+        const provenance = await verifyCommitProvenance(commit.sha, repository);
+        if (!provenance.ok) continue;
+        const fromCommit = await keysForCommitSha(
+          commit.sha,
+          headBranch,
+          extractAll,
+          options.resolveKeyFromCommitMessage,
+          true,
+          {
+            skipMarker: options.skipMarker,
+            useBranchFallback: false,
+            knownCommitMessage: commit.message,
+            knownPullRequests: provenance.prs,
+          }
+        );
+        for (const key of fromCommit) {
+          if (!seen.has(key)) {
+            seen.add(key);
+            keys.push(key);
+          }
+        }
+      }
+      return keys;
+    }
+  } else {
+    log.info(
+      `No previous successful ${run.workflowName} run on ${headBranch}; falling back to head/recent key scan`
+    );
+  }
+
+  return resolveIssueKeysForWorkflowRun(headSha, headBranch, repository, extractAll, {
+    ...options,
+    collectAll: true,
+  });
 }
 
 /** Keys from a push webhook (plus API scan when the payload omits commits). */

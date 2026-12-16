@@ -66,6 +66,14 @@ export function buildConfigSchema(): Schema {
         pattern: '^[A-Z][A-Z0-9_]*$',
         description: 'Jira project key; issue keys look like PROJ-123.',
       },
+      statusOrder: {
+        type: 'array',
+        items: { type: 'string', minLength: 1 },
+        minItems: 1,
+        uniqueItems: true,
+        description:
+          'Ordered Jira workflow statuses (earliest to latest) used by forward-only rules to block backward moves.',
+      },
       options: {
         type: 'object',
         additionalProperties: false,
@@ -85,6 +93,12 @@ export function buildConfigSchema(): Schema {
             maximum: 250,
             description:
               'On push deploys, push, and deployment events: scan up to this many recent commits for issue keys. 0 disables. Default 100.',
+          },
+          defaultDirection: {
+            type: 'string',
+            enum: ['any', 'forward-only'],
+            description:
+              'Default move direction for transition and deploy rules when a rule omits direction. Set forward-only with statusOrder to block backward moves. Default any.',
           },
           failOnJiraError: {
             type: 'boolean',
@@ -145,14 +159,26 @@ export function buildConfigSchema(): Schema {
             description: EVENT_NAMES.map((event) => `${event}: ${EVENTS[event]}`).join('\n'),
           },
           if: { type: 'object', description: 'Conditions on the GitHub event; all must match.' },
-          ifJiraStatus: { type: 'string', minLength: 1, description: 'Only when the issue is in this Jira status.' },
-          unlessJiraStatus: { type: 'string', minLength: 1, description: 'Skip when the issue is in this Jira status.' },
+          ifJiraStatus: textOrList('Only when the issue is in this Jira status (or any of these statuses).'),
+          unlessJiraStatus: textOrList('Skip when the issue is in this Jira status (or any of these statuses).'),
+          issueKeys: {
+            type: 'string',
+            enum: ['head-only', 'all-matching', 'since-last-success'],
+            description:
+              'Per-rule issue-key scope override: head-only (first key on the event/head commit), all-matching (every key found), or since-last-success (workflow_run only: commits since the previous successful run on the branch).',
+          },
           transitionTo: { type: 'string', minLength: 1, description: 'Move the issue to this exact Jira status.' },
           deployToJiraStatus: {
             const: true,
             description: 'workflow_run only: move the issue to the status mapped for the deployed environment (see deploy).',
           },
           comment: messageId('Post this message (id from messages).'),
+          direction: {
+            type: 'string',
+            enum: ['any', 'forward-only'],
+            description:
+              'transitionTo / deployToJiraStatus only: set forward-only to skip backward moves along statusOrder, or any to allow moving backward.',
+          },
           via: textOrList('transitionTo only: transition names to prefer when several lead to the status.'),
           onNoTransition: messageId('Message when no transition leads to the status (overrides options.noTransitionMessageId).'),
           commentAfterSuccess: messageId('Message posted after a successful transition.'),

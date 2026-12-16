@@ -129,4 +129,25 @@ describe('auditRules', () => {
       expect.stringContaining('posts a comment for every issue key in the pull_request text'),
     ]);
   });
+
+  it('requires actions: read when a rule uses issueKeys: since-last-success', () => {
+    const diffRule: BuiltSyncConfig = {
+      ...sample,
+      deploy: { branchToEnvironment: { dev: 'dev' }, environmentToJiraStatus: { dev: 'Deployed (Dev)' } },
+      rules: [
+        {
+          id: 'workflow_run:deploy-diff',
+          name: 'Deploy diff',
+          event: 'workflow_run',
+          issueKeys: 'since-last-success',
+          when: { workflow: 'Deploy', runEvent: 'push', conclusion: 'success' },
+          then: { kind: 'deploy' },
+        },
+      ],
+    };
+    const noActionsRead = template.replace('  actions: read\n', '');
+    expect(messages(auditWorkflow(diffRule, noActionsRead))).toContainEqual(
+      expect.stringContaining('actions: read')
+    );
+  });
 });

@@ -218,6 +218,14 @@ describe('matchRule', () => {
     };
     expect(conditionsMatch({ action: 'created', baseRef: 'main' }, onPr, null)).toBe(true);
   });
+
+  it('matches string and array ifJiraStatus / unlessJiraStatus', () => {
+    const ctx = prCtx('opened');
+    expect(conditionsMatch({ jiraStatusIs: ['In Progress', 'In Review'] }, ctx, 'In Review')).toBe(true);
+    expect(conditionsMatch({ jiraStatusIs: ['In Progress', 'In Review'] }, ctx, 'Done')).toBe(false);
+    expect(conditionsMatch({ jiraStatusIsNot: ['Done', 'CANCELLED'] }, ctx, 'In Review')).toBe(true);
+    expect(conditionsMatch({ jiraStatusIsNot: ['Done', 'CANCELLED'] }, ctx, 'CANCELLED')).toBe(false);
+  });
 });
 
 describe('parseGitHubEvent', () => {
@@ -250,11 +258,13 @@ describe('parseGitHubEvent', () => {
         head_branch: 'dev',
         html_url: 'https://github.com/o/r/actions/runs/1',
         id: 99,
+        workflow_id: 42,
       },
     });
     expect(parsed?.kind).toBe('workflow_run');
     if (parsed?.kind === 'workflow_run') {
       expect(parsed.runEvent).toBe('push');
+      expect(parsed.workflowId).toBe(42);
     }
   });
 

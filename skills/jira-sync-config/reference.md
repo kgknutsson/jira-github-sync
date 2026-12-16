@@ -13,8 +13,10 @@ Full reference: [docs/configuration.md](https://github.com/kgknutsson/jira-githu
   - name: Unique label
     when: pull_request              # event
     if: { action: closed, merged: true, baseRef: main }   # all must match; lists = any of
-    ifJiraStatus: In Review         # optional Jira-side filter (or unlessJiraStatus)
+    ifJiraStatus: [In Review, In Progress]                # optional Jira-side filter: string or list (or unlessJiraStatus)
     transitionTo: Done              # exactly one of: transitionTo / deployToJiraStatus: true / comment: <messageId>
+    direction: forward-only         # any | forward-only (requires top-level statusOrder; overrides options.defaultDirection)
+    issueKeys: all-matching         # head-only | all-matching | since-last-success (workflow_run only)
     via: [Finish]                   # transitionTo only
     onNoTransition: noTransition    # transitionTo / deploy only
     commentAfterSuccess: merged     # transitionTo / deploy only (needs commentOnIssue: true)
@@ -55,4 +57,4 @@ Full reference: [docs/configuration.md](https://github.com/kgknutsson/jira-githu
 - [ ] Checkout (`sparse-checkout: .github`) runs before the action
 - [ ] Merged to the default branch (needed for `workflow_run`)
 
-Validate: `npx -y https://github.com/kgknutsson/jira-github-sync/archive/refs/tags/v1.0.9.tar.gz validate .github/jira-sync.config.yml --workflow .github/workflows/jira-sync.yml`
+Validate: `npx -y https://github.com/kgknutsson/jira-github-sync/archive/refs/tags/v1.1.0.tar.gz validate .github/jira-sync.config.yml --workflow .github/workflows/jira-sync.yml`

@@ -15,6 +15,8 @@
  * ```
  */
 
+import type { TransitionDirection } from './types';
+
 /** Runtime options merged with {@link DEFAULT_SYNC_OPTIONS}. */
 export type SyncOptions = {
   /**
@@ -33,6 +35,11 @@ export type SyncOptions = {
    * Comment-only rules still use keys from the head commit only so failures do not spam every scanned ticket.
    */
   resolveKeysFromRecentCommits: number;
+  /**
+   * Default move direction for transition and deploy rules when a rule omits `direction`.
+   * Set `'forward-only'` together with top-level `statusOrder` to prevent accidental backward moves.
+   */
+  defaultDirection: TransitionDirection;
   /**
    * Fail the GitHub Actions job if Jira API returns an error (recommended `true` in CI).
    */
@@ -54,6 +61,7 @@ export const DEFAULT_SYNC_OPTIONS: SyncOptions = {
   resolveKeyFromCommitMessage: true,
   processAllMatchingIssueKeys: false,
   resolveKeysFromRecentCommits: 100,
+  defaultDirection: 'any',
   failOnJiraError: true,
   skipMarker: '[skip-jira]',
   noTransitionMessageId: 'noTransition',

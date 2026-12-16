@@ -25,6 +25,7 @@ export type PullRequestReviewContext = {
 export type WorkflowRunContext = {
   event: 'workflow_run';
   workflowName: string;
+  workflowId?: number;
   runEvent: string;
   conclusion: string | null;
   headSha: string;

@@ -22,8 +22,10 @@ import type {
   GithubLinkKind,
   JiraStepExtras,
   RuleConditions,
+  RuleIssueKeysMode,
   RuleStep,
   SyncRule,
+  TransitionDirection,
 } from './types';
 import { validateBuiltSyncConfig } from './validateConfig';
 
@@ -42,11 +44,17 @@ type Path = (string | number)[];
 type Raw = Record<string, unknown>;
 type Report = (path: Path, message: string, level?: 'error' | 'warning') => void;
 
-const TOP_KEYS = ['projectKey', 'options', 'messages', 'deploy', 'rules'];
-const OPTION_TYPES: Record<keyof SyncOptions, 'boolean' | 'string-or-null' | 'number' | 'string-list'> = {
+const TOP_KEYS = ['projectKey', 'statusOrder', 'options', 'messages', 'deploy', 'rules'];
+const DIRECTION_VALUES: readonly TransitionDirection[] = ['any', 'forward-only'];
+const ISSUE_KEYS_MODES: readonly RuleIssueKeysMode[] = ['head-only', 'all-matching', 'since-last-success'];
+const OPTION_TYPES: Record<
+  keyof SyncOptions,
+  'boolean' | 'string-or-null' | 'number' | 'string-list' | 'direction'
+> = {
   resolveKeyFromCommitMessage: 'boolean',
   processAllMatchingIssueKeys: 'boolean',
   resolveKeysFromRecentCommits: 'number',
+  defaultDirection: 'direction',
   failOnJiraError: 'boolean',
   skipMarker: 'string-or-null',
   noTransitionMessageId: 'string-or-null',
@@ -61,7 +69,9 @@ const RULE_KEYS = [
   'if',
   'ifJiraStatus',
   'unlessJiraStatus',
+  'issueKeys',
   ...ACTION_KEYS,
+  'direction',
   'via',
   'onNoTransition',
   'commentAfterSuccess',
@@ -198,6 +208,7 @@ function readConfig(raw: unknown, report: Report): BuiltSyncConfig | null {
   const messages = readStringMap(raw.messages, ['messages'], report);
   const options = readOptions(raw.options, messages, report);
   const deploy = readDeploy(raw.deploy, report);
+  const statusOrder = readStatusOrder(raw.statusOrder, report);
 
   const rules: SyncRule[] = [];
   if (!Array.isArray(raw.rules) || raw.rules.length === 0) {
@@ -209,7 +220,16 @@ function readConfig(raw: unknown, report: Report): BuiltSyncConfig | null {
     });
   }
 
-  return { projectKey, options, messages, deploy, rules };
+  return { projectKey, ...(statusOrder ? { statusOrder } : {}), options, messages, deploy, rules };
+}
+
+function readStatusOrder(raw: unknown, report: Report): string[] | undefined {
+  if (raw == null) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || !raw.every((item) => typeof item === 'string' && item.trim())) {
+    report(['statusOrder'], 'statusOrder must be a non-empty list of Jira status names');
+    return undefined;
+  }
+  return raw as string[];
 }
 
 function readOptions(raw: unknown, messages: Record<string, string>, report: Report): SyncOptions {
@@ -246,6 +266,12 @@ function readOptions(raw: unknown, messages: Record<string, string>, report: Rep
           ['options', key],
           `options.${key} must be an integer from 0 to ${MAX_RECENT_COMMITS}`
         );
+      }
+    } else if (type === 'direction') {
+      if (typeof value === 'string' && DIRECTION_VALUES.includes(value as TransitionDirection)) {
+        writable[key] = value;
+      } else {
+        report(['options', key], `options.${key} must be one of ${DIRECTION_VALUES.join(', ')}`);
       }
     } else if (type === 'string-list') {
       if (Array.isArray(value) && value.every((item) => typeof item === 'string' && item.length > 0)) {
@@ -312,13 +338,43 @@ function readRule(raw: unknown, index: number, report: Report): SyncRule | null 
   ] as const) {
     const value = raw[key];
     if (value === undefined) continue;
-    if (typeof value === 'string' && value.trim()) conditions[field] = value;
-    else report([...path, key], `${label}: ${key} must be a Jira status name`);
+    const list: unknown[] = Array.isArray(value) ? value : [value];
+    if (list.length > 0 && list.every((v) => typeof v === 'string' && v.trim())) {
+      const strings = list as string[];
+      const parsed = strings.length === 1 ? strings[0] : strings;
+      if (field === 'jiraStatusIs') conditions.jiraStatusIs = parsed;
+      else conditions.jiraStatusIsNot = parsed;
+    } else {
+      report([...path, key], `${label}: ${key} must be a Jira status name or a non-empty list of them`);
+    }
+  }
+
+  let issueKeys: RuleIssueKeysMode | undefined;
+  if (raw.issueKeys !== undefined) {
+    if (typeof raw.issueKeys === 'string' && ISSUE_KEYS_MODES.includes(raw.issueKeys as RuleIssueKeysMode)) {
+      if (raw.issueKeys === 'since-last-success' && kind !== 'workflow_run') {
+        report(
+          [...path, 'issueKeys'],
+          `${label}: issueKeys "since-last-success" only works on workflow_run rules`
+        );
+      } else {
+        issueKeys = raw.issueKeys as RuleIssueKeysMode;
+      }
+    } else {
+      report([...path, 'issueKeys'], `${label}: issueKeys must be one of ${ISSUE_KEYS_MODES.join(', ')}`);
+    }
   }
 
   const step = readStep(raw, kind, path, label, report);
   if (!name || !step) return null;
-  return { id: `${kind}:${slugify(name)}`, name, event: kind, when: conditions, then: step };
+  return {
+    id: `${kind}:${slugify(name)}`,
+    name,
+    event: kind,
+    when: conditions,
+    then: step,
+    ...(issueKeys ? { issueKeys } : {}),
+  };
 }
 
 function readConditions(
@@ -406,7 +462,7 @@ function readStep(
     }
   };
   onlyWith('via', ['transitionTo']);
-  for (const key of ['onNoTransition', 'commentAfterSuccess', 'commentWhenSkipped']) {
+  for (const key of ['direction', 'onNoTransition', 'commentAfterSuccess', 'commentWhenSkipped']) {
     onlyWith(key, ['transitionTo', 'deployToJiraStatus']);
   }
 
@@ -417,12 +473,22 @@ function readStep(
     else report([...path, 'commentOnIssue'], `${label}: commentOnIssue must be true or false`);
   }
 
+  let direction: TransitionDirection | undefined;
+  if (raw.direction !== undefined && action !== 'comment') {
+    if (typeof raw.direction === 'string' && DIRECTION_VALUES.includes(raw.direction as TransitionDirection)) {
+      direction = raw.direction as TransitionDirection;
+    } else {
+      report([...path, 'direction'], `${label}: direction must be one of ${DIRECTION_VALUES.join(', ')}`);
+    }
+  }
+
   if (action === 'comment') {
     const messageKey = text('comment');
     return messageKey ? { kind: 'comment', messageKey, commentOnIssue, extras } : null;
   }
 
   const options = {
+    ...(direction ? { direction } : {}),
     onNoTransition: text('onNoTransition'),
     commentAfterSuccess: text('commentAfterSuccess'),
     commentWhenSkipped: text('commentWhenSkipped'),

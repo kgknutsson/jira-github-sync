@@ -23,10 +23,15 @@ export function compileConfig(built: BuiltSyncConfig, validate = true) {
     'gi'
   );
 
+  const statusOrder = built.statusOrder ? [...built.statusOrder] : [];
+  const statusRank = new Map<string, number>(statusOrder.map((status, index) => [status, index]));
+
   return {
     built: { ...built, options },
     projectKey: built.projectKey,
     options,
+    statusOrder,
+    statusRank,
     issueKeyPattern,
     deployJobPattern: built.deploy.jobNameRegex ? new RegExp(built.deploy.jobNameRegex) : null,
     deployEnvToStatus: built.deploy.environmentToJiraStatus,

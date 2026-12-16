@@ -516,3 +516,248 @@ describe('explainIssueNotFound', () => {
     );
   });
 });
+
+describe('forward-only direction guard', () => {
+  beforeEach(() => {
+    vi.stubEnv('GITHUB_TOKEN', 'gh-token');
+    vi.stubEnv('GITHUB_REPOSITORY', 'org/repo');
+    vi.stubEnv('JIRA_BASE_URL', JIRA);
+    vi.stubEnv('JIRA_USER_EMAIL', 'bot@example.com');
+    vi.stubEnv('JIRA_API_TOKEN', 'token');
+  });
+
+  it('skips backward transitions when direction is forward-only and allows forward moves', async () => {
+    const compiled = compileYaml(
+      'projectKey: PROJ',
+      'statusOrder:',
+      '  - In Progress',
+      '  - In Review',
+      '  - Deployed (Dev)',
+      '  - Deployed (Test)',
+      '  - Done',
+      'options:',
+      '  defaultDirection: forward-only',
+      'deploy:',
+      '  branchToEnvironment: { dev: dev }',
+      '  environmentToJiraStatus: { dev: Deployed (Dev) }',
+      'rules:',
+      '  - name: Deploy dev',
+      '    when: workflow_run',
+      '    if: { workflow: Deploy, runEvent: push, conclusion: success }',
+      '    deployToJiraStatus: true'
+    );
+    const event: WorkflowRunContext = {
+      event: 'workflow_run',
+      workflowName: 'Deploy',
+      runEvent: 'push',
+      conclusion: 'success',
+      headSha: 'sha1',
+      headBranch: 'dev',
+      runUrl: 'https://github.com/org/repo/actions/runs/50',
+      runId: 50,
+      repository: 'org/repo',
+    };
+
+    const calls = stubFetch({
+      'GET https://api.github.com/repos/org/repo/commits?sha=sha1&per_page=100&page=1': [
+        { sha: 'sha1', commit: { message: 'PROJ-1 newer\nPROJ-2 already test\nPROJ-3 backlog' } },
+      ],
+      'GET https://api.github.com/repos/org/repo/commits/sha1': {
+        commit: { message: 'PROJ-1 newer\nPROJ-2 already test\nPROJ-3 backlog' },
+      },
+      'GET https://api.github.com/repos/org/repo/commits/sha1/pulls': [],
+      'GET https://api.github.com/repos/org/repo/actions/runs/50/jobs?per_page=100': {
+        jobs: [],
+      },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1?fields=status`]: { fields: { status: { name: 'In Progress' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {
+        transitions: [{ id: '10', name: 'Deployed (Dev)', to: { name: 'Deployed (Dev)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {},
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-2?fields=status`]: { fields: { status: { name: 'Deployed (Test)' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-3?fields=status`]: { fields: { status: { name: 'Backlog' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-3/transitions`]: {
+        transitions: [{ id: '10', name: 'Deployed (Dev)', to: { name: 'Deployed (Dev)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-3/transitions`]: {},
+    });
+
+    await runSyncForContext(compiled, event);
+
+    const transitionPosts = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/transitions'));
+    expect(transitionPosts.map((c) => c.url)).toEqual([
+      `${JIRA}/rest/api/3/issue/PROJ-1/transitions`,
+      `${JIRA}/rest/api/3/issue/PROJ-3/transitions`,
+    ]);
+  });
+
+  it('allows explicit direction: any override even when defaultDirection is forward-only', async () => {
+    const compiled = compileYaml(
+      'projectKey: PROJ',
+      'statusOrder: [In Progress, In Review, Done]',
+      'options:',
+      '  defaultDirection: forward-only',
+      'rules:',
+      '  - name: Rework',
+      '    when: release',
+      '    if: { action: published }',
+      '    direction: any',
+      '    transitionTo: In Progress'
+    );
+    const calls = stubFetch({
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1?fields=status`]: { fields: { status: { name: 'In Review' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {
+        transitions: [{ id: '5', name: 'Rework', to: { name: 'In Progress' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {},
+    });
+
+    const result = await runTransitionAction(compiled.built.rules[0]!.then as TransitionStep, {
+      jira,
+      compiled,
+      issueKey: 'PROJ-1',
+      jiraStatus: 'In Review',
+      event: {
+        event: 'release',
+        action: 'published',
+        tagName: 'v1',
+        releaseName: 'PROJ-1',
+        releaseUrl: 'https://github.com/org/repo/releases/tag/v1',
+        repository: 'org/repo',
+      },
+    });
+    expect(result).toBe('ok');
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/transitions'))).toBe(true);
+  });
+});
+
+describe('per-rule issueKeys modes', () => {
+  beforeEach(() => {
+    vi.stubEnv('GITHUB_TOKEN', 'gh-token');
+    vi.stubEnv('GITHUB_REPOSITORY', 'org/repo');
+    vi.stubEnv('JIRA_BASE_URL', JIRA);
+    vi.stubEnv('JIRA_USER_EMAIL', 'bot@example.com');
+    vi.stubEnv('JIRA_API_TOKEN', 'token');
+  });
+
+  it('uses since-last-success diff range on workflow_run deploy', async () => {
+    const compiled = compileYaml(
+      'projectKey: PROJ',
+      'statusOrder: [In Progress, Deployed (Dev), Deployed (Test)]',
+      'options:',
+      '  defaultDirection: forward-only',
+      '  resolveKeysFromRecentCommits: 0',
+      'deploy:',
+      '  branchToEnvironment: { test: test }',
+      '  environmentToJiraStatus: { test: Deployed (Test) }',
+      'rules:',
+      '  - name: Deploy diff',
+      '    when: workflow_run',
+      '    if: { workflow: Deploy, runEvent: push, conclusion: success }',
+      '    issueKeys: since-last-success',
+      '    deployToJiraStatus: true'
+    );
+    const event: WorkflowRunContext = {
+      event: 'workflow_run',
+      workflowName: 'Deploy',
+      workflowId: 777,
+      runEvent: 'push',
+      conclusion: 'success',
+      headSha: 'new-head',
+      headBranch: 'test',
+      runUrl: 'https://github.com/org/repo/actions/runs/200',
+      runId: 200,
+      repository: 'org/repo',
+    };
+
+    const calls = stubFetch({
+      'GET https://api.github.com/repos/org/repo/actions/workflows/777/runs?branch=test&status=success&per_page=20': {
+        workflow_runs: [
+          { id: 200, head_sha: 'new-head', head_branch: 'test', name: 'Deploy' },
+          { id: 190, head_sha: 'prev-ok', head_branch: 'test', name: 'Deploy' },
+        ],
+      },
+      'GET https://api.github.com/repos/org/repo/compare/prev-ok...new-head': {
+        status: 'ahead',
+        commits: [
+          { sha: 'c1', commit: { message: 'PROJ-10 first fix' } },
+          { sha: 'c2', commit: { message: 'PROJ-11 second fix' } },
+        ],
+      },
+      'GET https://api.github.com/repos/org/repo/commits/new-head/pulls': [],
+      'GET https://api.github.com/repos/org/repo/commits/c1/pulls': [],
+      'GET https://api.github.com/repos/org/repo/commits/c2/pulls': [],
+      'GET https://api.github.com/repos/org/repo/actions/runs/200/jobs?per_page=100': { jobs: [] },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-10?fields=status`]: { fields: { status: { name: 'Deployed (Dev)' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-10/transitions`]: {
+        transitions: [{ id: '20', name: 'Deployed (Test)', to: { name: 'Deployed (Test)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-10/transitions`]: {},
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-11?fields=status`]: { fields: { status: { name: 'In Progress' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-11/transitions`]: {
+        transitions: [{ id: '20', name: 'Deployed (Test)', to: { name: 'Deployed (Test)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-11/transitions`]: {},
+    });
+
+    await runSyncForContext(compiled, event);
+
+    const transitionPosts = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/transitions'));
+    expect(transitionPosts.map((c) => c.url)).toEqual([
+      `${JIRA}/rest/api/3/issue/PROJ-11/transitions`,
+      `${JIRA}/rest/api/3/issue/PROJ-10/transitions`,
+    ]);
+  });
+
+  it('supports per-rule issueKeys: all-matching on PR without global processAllMatchingIssueKeys', async () => {
+    const compiled = compileYaml(
+      'projectKey: PROJ',
+      'options:',
+      '  processAllMatchingIssueKeys: false',
+      'rules:',
+      '  - name: Release PR merged',
+      '    when: pull_request',
+      '    if: { action: closed, prState: closed, merged: true, baseRef: test }',
+      '    issueKeys: all-matching',
+      '    transitionTo: Deployed (Test)'
+    );
+    const calls = stubFetch({
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1?fields=status`]: { fields: { status: { name: 'Deployed (Dev)' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {
+        transitions: [{ id: '20', name: 'Deployed (Test)', to: { name: 'Deployed (Test)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-1/transitions`]: {},
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-2?fields=status`]: { fields: { status: { name: 'Deployed (Dev)' } } },
+      [`GET ${JIRA}/rest/api/3/issue/PROJ-2/transitions`]: {
+        transitions: [{ id: '20', name: 'Deployed (Test)', to: { name: 'Deployed (Test)' } }],
+      },
+      [`POST ${JIRA}/rest/api/3/issue/PROJ-2/transitions`]: {},
+    });
+
+    await runSyncForContext(compiled, {
+      event: 'pull_request',
+      action: 'closed',
+      pr: {
+        title: 'Promote dev to test',
+        body: 'Includes PROJ-1 and PROJ-2',
+        headRef: 'chore/promote',
+        baseRef: 'test',
+        htmlUrl: 'https://github.com/org/repo/pull/499',
+        merged: true,
+        draft: false,
+        state: 'closed',
+        headRepoFullName: 'org/repo',
+        labels: [],
+        authorLogin: 'dev',
+      },
+      repository: 'org/repo',
+      url: 'https://github.com/org/repo/pull/499',
+    });
+
+    const transitionPosts = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/transitions'));
+    expect(transitionPosts.map((c) => c.url)).toEqual([
+      `${JIRA}/rest/api/3/issue/PROJ-1/transitions`,
+      `${JIRA}/rest/api/3/issue/PROJ-2/transitions`,
+    ]);
+  });
+});
